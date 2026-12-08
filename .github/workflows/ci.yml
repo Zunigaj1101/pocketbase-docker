@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Lint Dockerfile with Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+
+      - name: Run release script unit tests
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+  smoke-test:
+    name: Build & Smoke Test (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux/amd64
+          - linux/arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read PB_VERSION from Dockerfile
+        id: version
+        run: |
+          PB_VERSION="$(grep -E '^ARG PB_VERSION=' Dockerfile | head -n1 | cut -d= -f2)"
+          echo "pb_version=${PB_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image for ${{ matrix.platform }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: pocketbase:ci-test
+          build-args: |
+            PB_VERSION=${{ steps.version.outputs.pb_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify binary version & non-root user
+        run: |
+          set -euo pipefail
+          ACTUAL_VER="$(docker run --rm --platform "${{ matrix.platform }}" pocketbase:ci-test --version)"
+          echo "PocketBase version output: ${ACTUAL_VER}"
+          echo "${ACTUAL_VER}" | grep -F "${{ steps.version.outputs.pb_version }}"
+
+          UID_OUT="$(docker run --rm --platform "${{ matrix.platform }}" --entrypoint id pocketbase:ci-test -u)"
+          echo "Container UID: ${UID_OUT}"
+          test "${UID_OUT}" = "1000"
+
+      - name: Verify /api/health endpoint
+        run: |
+          set -euo pipefail
+          docker run -d --name pb-smoke --platform "${{ matrix.platform }}" -p 8090:8090 pocketbase:ci-test
+          trap 'docker logs pb-smoke || true; docker rm -f pb-smoke || true' EXIT
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8090/api/health; then
+              echo ""
+              echo "Healthcheck passed on attempt ${i}"
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "PocketBase healthcheck failed to respond within 20s"
+          exit 1

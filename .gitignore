@@ -1,0 +1,8 @@
+pb_data/
+pb_public/
+pb_migrations/
+pb_hooks/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

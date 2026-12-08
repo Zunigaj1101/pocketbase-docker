@@ -1,0 +1,229 @@
+name: Release Multi-Arch Image
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'PocketBase version without leading v (defaults to VERSION file)'
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        description: 'PocketBase version without leading v'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      minor_version: ${{ steps.resolve.outputs.minor_version }}
+      images: ${{ steps.registries.outputs.images }}
+      dockerhub_enabled: ${{ steps.registries.outputs.dockerhub_enabled }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate PocketBase version
+        id: resolve
+        run: |
+          set -euo pipefail
+          INPUT_VER="${{ inputs.version }}"
+          if [ -n "${INPUT_VER}" ]; then
+            RAW_VER="${INPUT_VER}"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RAW_VER="${GITHUB_REF_NAME}"
+          else
+            RAW_VER="$(tr -d '[:space:]' < VERSION)"
+          fi
+
+          VER="${RAW_VER#v}"
+          if ! [[ "${VER}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "Invalid semver version: ${RAW_VER}" >&2
+            exit 1
+          fi
+
+          MINOR="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          echo "minor_version=${MINOR}" >> "${GITHUB_OUTPUT}"
+
+          BASE_URL="https://ganigeorgiev.com/meta/pocketbase/pocketbase/download/v${VER}"
+          curl -fsSL "${BASE_URL}/checksums.txt" -o /tmp/checksums.txt
+          grep -q "  pocketbase_${VER}_linux_amd64.zip$" /tmp/checksums.txt
+          grep -q "  pocketbase_${VER}_linux_arm64.zip$" /tmp/checksums.txt
+
+      - name: Determine target registries
+        id: registries
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          IMAGES="ghcr.io/${OWNER_LOWER}/pocketbase"
+
+          if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+            IMAGES="${IMAGES}"$'\n'"docker.io/${DOCKERHUB_USERNAME}/pocketbase"
+            echo "dockerhub_enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "dockerhub_enabled=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets not configured; publishing to GHCR only."
+          fi
+
+          {
+            echo "images<<EOF"
+            echo "${IMAGES}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-and-publish:
+    name: Build, Test & Publish Multi-Arch
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build single-arch image for pre-publish smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: pocketbase:release-test
+          build-args: |
+            PB_VERSION=${{ needs.prepare.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run pre-publish smoke test
+        run: |
+          set -euo pipefail
+          VERSION_OUTPUT="$(docker run --rm pocketbase:release-test --version)"
+          echo "Verified binary version: ${VERSION_OUTPUT}"
+          echo "${VERSION_OUTPUT}" | grep -q "${{ needs.prepare.outputs.version }}"
+
+          docker run -d --name pb-release-smoke -p 127.0.0.1:8090:8090 pocketbase:release-test
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8090/api/health | grep -q '"code":200'; then
+              echo "Healthcheck passed"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs pb-release-smoke || true
+          exit 1
+
+      - name: Clean up smoke test container
+        if: always()
+        run: docker rm -f pb-release-smoke || true
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: needs.prepare.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags & OCI labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ needs.prepare.outputs.images }}
+          tags: |
+            type=raw,value=${{ needs.prepare.outputs.version }}
+            type=raw,value=${{ needs.prepare.outputs.minor_version }}
+            type=raw,value=latest
+
+      - name: Build and push multi-arch images (amd64 + arm64) with SBOM & provenance
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            PB_VERSION=${{ needs.prepare.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Sync README to Docker Hub
+        if: needs.prepare.outputs.dockerhub_enabled == 'true'
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ secrets.DOCKERHUB_USERNAME }}/pocketbase
+          short-description: Clean, multi-arch, checksum-verified PocketBase Docker image (amd64 & arm64)
+          readme-filepath: ./README.md
+
+      - name: Download official checksums.txt and draft release notes
+        id: notes
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          BASE_URL="https://ganigeorgiev.com/meta/pocketbase/pocketbase/download/v${VER}"
+          curl -fsSL "${BASE_URL}/checksums.txt" -o checksums.txt
+
+          AMD64_SHA="$(grep -F "  pocketbase_${VER}_linux_amd64.zip" checksums.txt | awk '{print $1}')"
+          ARM64_SHA="$(grep -F "  pocketbase_${VER}_linux_arm64.zip" checksums.txt | awk '{print $1}')"
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+
+          {
+            echo "## PocketBase v${VER} (Multi-Arch)"
+            echo ""
+            echo "- **Upstream Release**: https://ganigeorgiev.com/pocketbase/pocketbase/releases?filter=tag%3D%27v${VER}%27"
+            echo "- **Architectures**: \`linux/amd64\`, \`linux/arm64\`"
+            echo "- **Image Digest**: \`${{ steps.push.outputs.digest }}\`"
+            echo ""
+            echo "### Verified Official Checksums (\`checksums.txt\`)"
+            echo "- \`pocketbase_${VER}_linux_amd64.zip\`: \`${AMD64_SHA}\`"
+            echo "- \`pocketbase_${VER}_linux_arm64.zip\`: \`${ARM64_SHA}\`"
+            echo ""
+            echo "### Container Registries"
+            echo "- \`ghcr.io/${OWNER_LOWER}/pocketbase:${VER}\` (\`${{ needs.prepare.outputs.minor_version }}\`, \`latest\`)"
+            if [ "${{ needs.prepare.outputs.dockerhub_enabled }}" == "true" ]; then
+              echo "- \`${{ secrets.DOCKERHUB_USERNAME }}/pocketbase:${VER}\` (\`${{ needs.prepare.outputs.minor_version }}\`, \`latest\`)"
+            fi
+          } > release-notes.md
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.prepare.outputs.version }}
+          name: v${{ needs.prepare.outputs.version }}
+          body_path: release-notes.md
+          files: checksums.txt
+          make_latest: true

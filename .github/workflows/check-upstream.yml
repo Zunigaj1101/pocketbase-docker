@@ -1,0 +1,113 @@
+name: Check Upstream PocketBase Releases
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional explicit PocketBase version (e.g. 0.43.1)"
+        required: false
+        default: ""
+        type: string
+      force_publish:
+        description: "Trigger build & publish even if git tag already exists"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  packages: write
+  attestations: write
+  id-token: write
+
+concurrency:
+  group: upstream-release-sync
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check Upstream & Tag Release
+    runs-on: ubuntu-latest
+    outputs:
+      should_publish: ${{ steps.sync.outputs.should_publish }}
+      version: ${{ steps.sync.outputs.version }}
+      ref: ${{ steps.sync.outputs.ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check latest PocketBase release & checksums.txt
+        id: upstream
+        run: |
+          set -euo pipefail
+          ARGS=(--update-dockerfile)
+          if [ -n "${{ inputs.version }}" ]; then
+            ARGS+=(--version "${{ inputs.version }}")
+          fi
+          python3 scripts/check_release.py "${ARGS[@]}"
+
+      - name: Commit version bump, tag, and create GitHub Release
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.upstream.outputs.latest_version }}"
+          TAG="${{ steps.upstream.outputs.tag }}"
+          AMD64_SHA="${{ steps.upstream.outputs.amd64_sha256 }}"
+          ARM64_SHA="${{ steps.upstream.outputs.arm64_sha256 }}"
+          CHECKSUMS_URL="${{ steps.upstream.outputs.checksums_url }}"
+          RELEASE_URL="${{ steps.upstream.outputs.release_url }}"
+
+          TAG_EXISTS="false"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            TAG_EXISTS="true"
+          fi
+
+          if [ "${TAG_EXISTS}" = "true" ] && [ "${{ inputs.force_publish }}" != "true" ]; then
+            echo "Tag ${TAG} already exists on origin. Nothing to release."
+            echo "should_publish=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if ! git diff --quiet Dockerfile; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Dockerfile
+            git commit -m "chore(release): bump PocketBase to ${TAG}"
+            git push origin HEAD:main
+          fi
+
+          if [ "${TAG_EXISTS}" != "true" ]; then
+            git tag -a "${TAG}" -m "PocketBase ${TAG}"
+            git push origin "refs/tags/${TAG}"
+
+            NOTES="$(printf '%s\n' \
+              "Automated multi-arch Docker release for **PocketBase ${TAG}**." \
+              "" \
+              "- **Upstream Release:** ${RELEASE_URL}" \
+              "- **Official Checksums:** ${CHECKSUMS_URL}" \
+              "- \`pocketbase_${VERSION}_linux_amd64.zip\`: \`${AMD64_SHA}\`" \
+              "- \`pocketbase_${VERSION}_linux_arm64.zip\`: \`${ARM64_SHA}\`"
+            )"
+            gh release create "${TAG}" --title "PocketBase ${TAG}" --notes "${NOTES}"
+          fi
+
+          echo "should_publish=true" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "ref=refs/tags/${TAG}" >> "${GITHUB_OUTPUT}"
+
+  publish:
+    name: Publish Multi-Arch Images
+    needs: check
+    if: needs.check.outputs.should_publish == 'true'
+    uses: ./.github/workflows/build-and-publish.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+      ref: ${{ needs.check.outputs.ref }}
+      tag_latest: true
+    secrets: inherit

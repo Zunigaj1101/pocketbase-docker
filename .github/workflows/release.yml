@@ -205,7 +205,7 @@ jobs:
       - name: Sync README to Docker Hub
         if: needs.prepare.outputs.dockerhub_enabled == 'true'
         continue-on-error: true
-        uses: peter-evans/dockerhub-description@v4
+        uses: peter-evans/dockerhub-description@v5
         with:
           username: ${{ needs.prepare.outputs.dockerhub_user }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}

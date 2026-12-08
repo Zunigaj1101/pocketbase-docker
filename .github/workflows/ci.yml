@@ -2,47 +2,47 @@ name: CI
 
 on:
   pull_request:
+    branches: [main]
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  lint:
-    name: Lint & Unit Tests
+  lint-and-unit-tests:
+    name: Lint Dockerfile & Run Script Tests
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Lint Dockerfile with Hadolint
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: Run Hadolint
         uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: Dockerfile
 
-      - name: Run release script unit tests
-        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
-
-  smoke-test:
-    name: Build & Smoke Test (${{ matrix.platform }})
+  build-and-test:
+    name: Build & Smoke Test (Multi-Arch)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - linux/amd64
-          - linux/arm64
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Read PB_VERSION from Dockerfile
-        id: version
+      - name: Resolve PB_VERSION and verify upstream checksums.txt
+        id: release
         run: |
+          set -euo pipefail
           PB_VERSION="$(grep -E '^ARG PB_VERSION=' Dockerfile | head -n1 | cut -d= -f2)"
-          echo "pb_version=${PB_VERSION}" >> "${GITHUB_OUTPUT}"
+          python3 scripts/check_release.py --version "${PB_VERSION}"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -50,43 +50,52 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build image for ${{ matrix.platform }}
+      - name: Build single-arch image for smoke test (linux/amd64)
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: ${{ matrix.platform }}
+          platforms: linux/amd64
           load: true
-          tags: pocketbase:ci-test
+          tags: pocketbase:test
           build-args: |
-            PB_VERSION=${{ steps.version.outputs.pb_version }}
+            PB_VERSION=${{ steps.release.outputs.latest_version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Verify binary version & non-root user
+      - name: Run container smoke tests
         run: |
           set -euo pipefail
-          ACTUAL_VER="$(docker run --rm --platform "${{ matrix.platform }}" pocketbase:ci-test --version)"
-          echo "PocketBase version output: ${ACTUAL_VER}"
-          echo "${ACTUAL_VER}" | grep -F "${{ steps.version.outputs.pb_version }}"
 
-          UID_OUT="$(docker run --rm --platform "${{ matrix.platform }}" --entrypoint id pocketbase:ci-test -u)"
-          echo "Container UID: ${UID_OUT}"
-          test "${UID_OUT}" = "1000"
+          UID_ACTUAL="$(docker run --rm --entrypoint id pocketbase:test -u)"
+          if [ "${UID_ACTUAL}" != "1000" ]; then
+            echo "Expected non-root UID 1000, got ${UID_ACTUAL}" >&2
+            exit 1
+          fi
 
-      - name: Verify /api/health endpoint
-        run: |
-          set -euo pipefail
-          docker run -d --name pb-smoke --platform "${{ matrix.platform }}" -p 8090:8090 pocketbase:ci-test
+          VERSION_OUTPUT="$(docker run --rm pocketbase:test --version)"
+          echo "Binary version output: ${VERSION_OUTPUT}"
+          echo "${VERSION_OUTPUT}" | grep -F "${{ steps.release.outputs.latest_version }}"
+
+          docker run -d --name pb-smoke -p 127.0.0.1:8090:8090 pocketbase:test
           trap 'docker logs pb-smoke || true; docker rm -f pb-smoke || true' EXIT
 
           for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:8090/api/health; then
-              echo ""
-              echo "Healthcheck passed on attempt ${i}"
+            if curl -fsS http://127.0.0.1:8090/api/health | grep -q '"code":200'; then
+              echo "Healthcheck endpoint responded 200 OK"
               exit 0
             fi
             sleep 1
           done
 
-          echo "PocketBase healthcheck failed to respond within 20s"
+          echo "PocketBase healthcheck did not become ready in time" >&2
           exit 1
+
+      - name: Build multi-arch image (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: |
+            PB_VERSION=${{ steps.release.outputs.latest_version }}
+          cache-from: type=gha

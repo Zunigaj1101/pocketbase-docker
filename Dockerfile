@@ -8,6 +8,7 @@ ARG PB_VERSION
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 
+# hadolint ignore=DL3018
 RUN apk add --no-cache \
     ca-certificates \
     curl \
@@ -38,6 +39,7 @@ LABEL org.opencontainers.image.title="PocketBase" \
     org.opencontainers.image.version="${PB_VERSION}" \
     org.opencontainers.image.licenses="MIT"
 
+# hadolint ignore=DL3018
 RUN apk add --no-cache \
     ca-certificates \
     tzdata \

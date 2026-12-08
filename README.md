@@ -98,17 +98,10 @@ Or check the upstream release feed and `checksums.txt` directly:
 python3 scripts/check_release.py
 ```
 
-## GitHub Actions Setup
+## Automated Builds & Verification
 
 Three workflows live under [`.github/workflows`](./.github/workflows):
 
 1. [`ci.yml`](./.github/workflows/ci.yml): Runs Hadolint, Python unit tests, `linux/amd64` smoke tests (binary version, UID `1000`, `/api/health`), and multi-arch (`linux/amd64` + `linux/arm64`) build validation on pull requests and pushes to `main`.
-2. [`check-upstream.yml`](./.github/workflows/check-upstream.yml): Polls `https://ganigeorgiev.com/meta/pocketbase/pocketbase/releases.atom?channel=default` every 6 hours (or via manual dispatch), updates `Dockerfile`, creates the `vX.Y.Z` tag, and calls `release.yml`.
-3. [`release.yml`](./.github/workflows/release.yml): Runs multi-arch (`linux/amd64` + `linux/arm64`) smoke tests, builds and pushes images with provenance + SBOM attestations to GHCR (always, via `GITHUB_TOKEN`) and Docker Hub (when configured), syncs the Docker Hub README, and publishes a GitHub Release with `checksums.txt`.
-
-### Required Repository Secrets
-
-- `DOCKERHUB_USERNAME`: Docker Hub username (`zunigaj1101`)
-- `DOCKERHUB_TOKEN`: Docker Hub Personal Access Token with **Read & Write** scope
-
-*(If Docker Hub secrets are omitted, builds still publish cleanly to `ghcr.io/zunigaj1101/pocketbase`.)*
+2. [`check-upstream.yml`](./.github/workflows/check-upstream.yml): Polls `https://ganigeorgiev.com/meta/pocketbase/pocketbase/releases.atom?channel=default` every 6 hours, updates `Dockerfile`, creates the `vX.Y.Z` tag, and triggers `release.yml`.
+3. [`release.yml`](./.github/workflows/release.yml): Runs multi-arch (`linux/amd64` + `linux/arm64`) smoke tests, builds and pushes images with provenance + SBOM attestations to GHCR and Docker Hub, and publishes a GitHub Release with `checksums.txt`.

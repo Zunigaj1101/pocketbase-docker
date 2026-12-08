@@ -23,7 +23,8 @@ RUN set -eux; \
     curl -fsSL "${BASE_URL}/${PB_ZIP}" -o "${PB_ZIP}"; \
     EXPECTED_SHA="$(grep -F "  ${PB_ZIP}" checksums.txt)"; \
     test -n "${EXPECTED_SHA}"; \
-    printf '%s\n' "${EXPECTED_SHA}" | sha256sum -c -; \
+    printf '%s\n' "${EXPECTED_SHA}" > expected.sha256; \
+    sha256sum -c expected.sha256; \
     unzip -q "${PB_ZIP}" pocketbase -d /tmp/pb/out; \
     chmod 0755 /tmp/pb/out/pocketbase
 

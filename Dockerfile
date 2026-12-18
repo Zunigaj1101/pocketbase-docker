@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG PB_VERSION=0.43.1
+ARG PB_VERSION=0.43.3
 
 FROM --platform=$BUILDPLATFORM alpine:3 AS downloader
 
